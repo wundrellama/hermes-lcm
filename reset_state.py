@@ -53,6 +53,7 @@ class ResetStateMixin:
         """
         self._reset_session_counters()
         self._reset_compaction_progress()
+        self._preflight_maintenance_requested = False
         self._generated_ignored_active_replay_placeholder_hashes = set()
         self._generated_ignored_active_replay_placeholder_message_ids = set()
         self._compression_boundary_ingest_pending = False

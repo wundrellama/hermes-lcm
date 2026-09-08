@@ -20535,6 +20535,11 @@ class TestDeferredMaintenanceDebt:
         assert state is not None
         assert state.debt_kind == "raw_backlog"
         assert state.debt_size_estimate > 0
+        # Local policy: debt persists below threshold without scheduling
+        # summary-only preflight work. It becomes eligible at threshold.
+        assert count_messages_tokens(compressed) < engine.threshold_tokens
+        assert engine.should_compress_preflight(compressed) is False
+        engine.threshold_tokens = count_messages_tokens(compressed)
         assert engine.should_compress_preflight(compressed) is True
         refreshed = engine._lifecycle.get_by_conversation(engine._conversation_id)
         assert refreshed is not None

@@ -68,6 +68,7 @@ class CompactionMixin:
 
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
+        self._preflight_maintenance_requested = False
         self._preflight_cleanup_only_due_to_boundary_cooldown = False
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
@@ -149,6 +150,12 @@ class CompactionMixin:
                 self._last_compression_noop_reason = pre_ingest_noop_reason
                 logger.info("LCM preflight compression no-op: %s", pre_ingest_noop_reason)
                 return False
+            # A normalized replay is not context pressure. Cleanup/overflow
+            # were handled above; eligible old messages alone must not trigger
+            # a below-threshold summarization pass.
+            if self.threshold_tokens <= 0 or replay_rough < self.threshold_tokens:
+                self._refresh_raw_backlog_debt(replay_messages, observed_tokens=replay_rough)
+                return False
             eligible, reason = self._leaf_compaction_candidate_status(
                 replay_messages,
                 allow_partial_leaf=bool(
@@ -197,8 +204,7 @@ class CompactionMixin:
             logger.info("LCM preflight compression no-op: %s", reason)
             return False
         self._refresh_raw_backlog_debt(messages, observed_tokens=rough)
-        if self._should_run_deferred_maintenance(messages, observed_tokens=rough):
-            return self._mark_preflight_compression_requested()
+        # Keep debt recorded, but defer summary-only work until threshold.
         return False
 
     def _replay_diff_requests_ingest_cleanup(
@@ -376,6 +382,8 @@ class CompactionMixin:
         4. Check if condensation is needed
         5. Assemble new active context: summaries + fresh tail
         """
+        preflight_requested = getattr(self, "_preflight_maintenance_requested", False)
+        self._preflight_maintenance_requested = False
         if not messages:
             self._last_compression_status = "noop"
             self._last_compression_noop_reason = "empty message list"
@@ -428,12 +436,27 @@ class CompactionMixin:
         # or provider context after the durable row has been written.
         working_messages = self._ingest_messages(messages)
         ingest_cleanup_changed_active_context = working_messages != messages
+        # Preflight cleanup is not permission to spend on summaries. The host
+        # supplies its full request estimate here (including system/tools), so
+        # prefer it over the replay-only estimate. Manual/focused compression
+        # and provider overflow retain their existing recovery behavior.
+        maintenance_tokens = (
+            current_tokens if current_tokens is not None and current_tokens > 0
+            else count_messages_tokens(messages)
+        )
+        subthreshold_maintenance = bool(
+            preflight_requested
+            and not force
+            and focus_topic is None
+            and not force_overflow
+            and (self.threshold_tokens <= 0 or maintenance_tokens < self.threshold_tokens)
+        )
         cleanup_only_due_to_boundary_cooldown = bool(
             self._preflight_cleanup_only_due_to_boundary_cooldown
             and not force_overflow
         )
         self._preflight_cleanup_only_due_to_boundary_cooldown = False
-        if cleanup_only_due_to_boundary_cooldown:
+        if cleanup_only_due_to_boundary_cooldown or subthreshold_maintenance:
             sanitized_messages = self._sanitize_active_context_messages(
                 working_messages,
                 insert_missing_tool_stubs=False,
